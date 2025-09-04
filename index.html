@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Data Quality Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root { --bg:#0b1220; --panel:#111a2b; --muted:#7f8dab; --accent:#60a5fa; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444;}
+    *{box-sizing:border-box} body{margin:0;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,cantarell,sans-serif;background:var(--bg);color:#e5e7eb}
+    header{padding:20px 24px;border-bottom:1px solid #223148;background:linear-gradient(180deg,#0c1423,#0b1220)}
+    h1{margin:0;font-size:20px;letter-spacing:.3px}
+    main{padding:24px;display:grid;gap:16px;grid-template-columns: 320px 1fr}
+    .card{background:var(--panel);border:1px solid #223148;border-radius:14px;padding:16px}
+    .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+    .muted{color:var(--muted);font-size:12px}
+    .stat{display:flex;flex-direction:column;padding:12px 14px;border-radius:12px;background:#0e1728;border:1px solid #223148;min-width:120px}
+    .stat b{font-size:20px}
+    label{font-size:12px;color:var(--muted);display:block;margin-bottom:6px}
+    select,button,input{background:#0e1728;border:1px solid #223148;border-radius:10px;color:#e5e7eb;padding:8px 10px}
+    canvas{width:100%;height:300px}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:8px 10px;border-bottom:1px solid #223148;font-size:12px}
+    th{text-align:left;color:#9fb0cc}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+    footer{padding:20px 24px;color:var(--muted);font-size:12px;text-align:center}
+    .pill{display:inline-block;padding:2px 8px;border-radius:999px;border:1px solid #223148;background:#0e1728;color:#9fb0cc}
+    .hidden{display:none}
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>🧭 Data Quality Dashboard — SQL Live</h1>
+    <div class="muted">Los gráficos se generan en tiempo real mediante consultas SQL hacia la base de datos.</div>
+  </header>
+  <main>
+    <section class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <div>
+          <label>Tabla</label>
+          <select id="tableSelect"></select>
+        </div>
+        <div>
+          <label for="columnSelect">Columna (numérica)</label>
+          <select id="columnSelect"></select>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="stat"><span class="muted">Filas</span><b id="rows">—</b></div>
+        <div class="stat"><span class="muted">Duplicadas</span><b id="dupes">—</b><span class="muted" id="dupePct"></span></div>
+      </div>
+
+      <div class="muted" style="margin-top:8px">Vista previa</div>
+      <div style="max-height:220px;overflow:auto;border:1px solid #223148;border-radius:12px">
+        <table id="previewTable"></table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="grid">
+        <div>
+          <h3 style="margin-top:0">Nulos por columna</h3>
+          <canvas id="nullsChart"></canvas>
+        </div>
+        <div>
+          <h3 style="margin-top:0">Cardinalidad (valores únicos)</h3>
+          <canvas id="uniqueChart"></canvas>
+        </div>
+      </div>
+      <div class="grid" style="margin-top:16px">
+        <div>
+          <h3 style="margin-top:0">Distribución de tipos de datos</h3>
+          <canvas id="typesChart"></canvas>
+        </div>
+        <div>
+          <h3 style="margin-top:0">Histograma (columna elegida)</h3>
+          <canvas id="histChart"></canvas>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>© 2025 Data Quality Dashboard · Vercel Python + Chart.js</footer>
+
+  <script>
+    const tableSelect = document.getElementById('tableSelect');
+    const columnSelect = document.getElementById('columnSelect');
+    const rowsEl = document.getElementById('rows');
+    const dupesEl = document.getElementById('dupes');
+    const dupePctEl = document.getElementById('dupePct');
+    const previewTable = document.getElementById('previewTable');
+
+    let nullsChart, uniqueChart, typesChart, histChart;
+
+    async function api(path) {
+      const r = await fetch(path, { cache: "no-store" });
+      if (!r.ok) throw new Error(await r.text());
+      return r.json();
+    }
+
+    function renderTable(columns, rows) {
+      if (!columns?.length) { previewTable.innerHTML = ""; return; }
+      let html = "<thead><tr>";
+      columns.forEach(c => html += `<th>${c}</th>`);
+      html += "</tr></thead><tbody>";
+      rows.forEach(row => {
+        html += "<tr>";
+        row.forEach(cell => html += `<td>${cell === null ? "<i>null</i>" : cell}</td>`);
+        html += "</tr>";
+      });
+      html += "</tbody>";
+      previewTable.innerHTML = html;
+    }
+
+    function chartOrUpdate(ctxId, cfg) {
+      const el = document.getElementById(ctxId);
+      if (cfg.type === 'bar') cfg.options = {responsive:true, scales:{x:{ticks:{autoSkip:false}}}};
+      if (ctxId === 'typesChart') cfg.options = {responsive:true};
+      if (ctxId === 'histChart') cfg.options = {responsive:true};
+      switch (ctxId) {
+        case 'nullsChart':
+          if (nullsChart) { nullsChart.destroy(); }
+          nullsChart = new Chart(el, cfg); break;
+        case 'uniqueChart':
+          if (uniqueChart) { uniqueChart.destroy(); }
+          uniqueChart = new Chart(el, cfg); break;
+        case 'typesChart':
+          if (typesChart) { typesChart.destroy(); }
+          typesChart = new Chart(el, cfg); break;
+        case 'histChart':
+          if (histChart) { histChart.destroy(); }
+          histChart = new Chart(el, cfg); break;
+      }
+    }
+
+    async function loadTables() {
+      const { tables } = await api('/api/tables');
+      tableSelect.innerHTML = tables.map(t => `<option value="${t.schema}.${t.table}">${t.schema}.${t.table}</option>`).join('');
+      if (tables.length) {
+        await loadSummary();
+      }
+    }
+
+    async function loadSummary() {
+      const table = tableSelect.value;
+      const data = await api(`/api/summary?table=${encodeURIComponent(table)}`);
+      const { row_stats, columns } = data;
+
+      rowsEl.textContent = row_stats.total_rows.toLocaleString();
+      dupesEl.textContent = row_stats.duplicate_rows.toLocaleString();
+      dupePctEl.textContent = `(${(row_stats.duplicate_pct*100).toFixed(2)}%)`;
+
+      // Preview
+      const prev = await api(`/api/preview?table=${encodeURIComponent(table)}&limit=10`);
+      renderTable(prev.columns, prev.rows);
+
+      // Nulls chart
+      const labels = columns.map(c => c.name);
+      const nulls = columns.map(c => c.nulls);
+      chartOrUpdate('nullsChart', { type:'bar', data:{ labels, datasets:[{ label:'Nulos', data:nulls }] } });
+
+      // Unique chart
+      const unique = columns.map(c => c.unique);
+      chartOrUpdate('uniqueChart', { type:'bar', data:{ labels, datasets:[{ label:'Únicos', data:unique }] } });
+
+      // Types pie
+      const typeMap = {};
+      columns.forEach(c => { typeMap[c.data_type] = (typeMap[c.data_type]||0)+1; });
+      const tLabels = Object.keys(typeMap);
+      const tCounts = Object.values(typeMap);
+      chartOrUpdate('typesChart', { type:'pie', data:{ labels:tLabels, datasets:[{ label:'Tipos', data:tCounts }] } });
+
+      // Column selector (numeric only)
+      const numericCols = columns.filter(c => c.numeric_stats || false).map(c => c.name);
+      columnSelect.innerHTML = numericCols.map(c => `<option>${c}</option>`).join('');
+      if (numericCols.length) {
+        columnSelect.parentElement.classList.remove('hidden');
+        await loadHistogram();
+      } else {
+        columnSelect.parentElement.classList.add('hidden');
+        chartOrUpdate('histChart', { type:'bar', data:{labels:[], datasets:[{label:'Histograma', data:[]}]} });
+      }
+    }
+
+    async function loadHistogram() {
+      const table = tableSelect.value;
+      const col = columnSelect.value;
+      if (!col) return;
+      const { histogram } = await api(`/api/histogram?table=${encodeURIComponent(table)}&column=${encodeURIComponent(col)}&buckets=20`);
+      const labels = histogram.map(h => h.bucket);
+      const values = histogram.map(h => h.count);
+      chartOrUpdate('histChart', { type:'bar', data:{ labels, datasets:[{ label:`${col}`, data: values }] } });
+    }
+
+    tableSelect.addEventListener('change', loadSummary);
+    columnSelect.addEventListener('change', loadHistogram);
+
+    loadTables().catch(err => alert(err));
+  </script>
+</body>
+</html>
